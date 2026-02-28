@@ -49,9 +49,46 @@ const (
 	IKCP_DEADLINK    = 20
 	IKCP_THRESH_INIT = 2
 	IKCP_THRESH_MIN  = 2
-	IKCP_PROBE_INIT  = 7000   // 7 secs to probe window size
+	IKCP_PROBE_INIT  = 500    // 500ms to probe window size
 	IKCP_PROBE_LIMIT = 120000 // up to 120 secs to probe window
 	IKCP_SN_OFFSET   = 12
+)
+
+type PacketType int8
+
+const (
+	IKCP_PACKET_REGULAR PacketType = iota
+	IKCP_PACKET_FEC
+)
+
+type FlushType int8
+
+const (
+	IKCP_FLUSH_ACKONLY FlushType = 1 << iota
+	IKCP_FLUSH_FULL
+)
+
+type KCPLogType int32
+
+const (
+	IKCP_LOG_OUTPUT KCPLogType = 1 << iota
+	IKCP_LOG_INPUT
+	IKCP_LOG_SEND
+	IKCP_LOG_RECV
+	IKCP_LOG_OUT_ACK
+	IKCP_LOG_OUT_PUSH
+	IKCP_LOG_OUT_WASK
+	IKCP_LOG_OUT_WINS
+	IKCP_LOG_IN_ACK
+	IKCP_LOG_IN_PUSH
+	IKCP_LOG_IN_WASK
+	IKCP_LOG_IN_WINS
+)
+
+const (
+	IKCP_LOG_OUTPUT_ALL = IKCP_LOG_OUTPUT | IKCP_LOG_OUT_ACK | IKCP_LOG_OUT_PUSH | IKCP_LOG_OUT_WASK | IKCP_LOG_OUT_WINS
+	IKCP_LOG_INPUT_ALL  = IKCP_LOG_INPUT | IKCP_LOG_IN_ACK | IKCP_LOG_IN_PUSH | IKCP_LOG_IN_WASK | IKCP_LOG_IN_WINS
+	IKCP_LOG_ALL        = IKCP_LOG_OUTPUT_ALL | IKCP_LOG_INPUT_ALL | IKCP_LOG_SEND | IKCP_LOG_RECV
 )
 
 // monotonic reference time point
@@ -63,59 +100,8 @@ func currentMs() uint32 { return uint32(time.Since(refTime) / time.Millisecond) 
 // output_callback is a prototype which ought capture conn and call conn.Write
 type output_callback func(buf []byte, size int)
 
-/* encode 8 bits unsigned int */
-func ikcp_encode8u(p []byte, c byte) []byte {
-	p[0] = c
-	return p[1:]
-}
-
-/* decode 8 bits unsigned int */
-func ikcp_decode8u(p []byte, c *byte) []byte {
-	*c = p[0]
-	return p[1:]
-}
-
-/* encode 16 bits unsigned int (lsb) */
-func ikcp_encode16u(p []byte, w uint16) []byte {
-	binary.LittleEndian.PutUint16(p, w)
-	return p[2:]
-}
-
-/* decode 16 bits unsigned int (lsb) */
-func ikcp_decode16u(p []byte, w *uint16) []byte {
-	*w = binary.LittleEndian.Uint16(p)
-	return p[2:]
-}
-
-/* encode 32 bits unsigned int (lsb) */
-func ikcp_encode32u(p []byte, l uint32) []byte {
-	binary.LittleEndian.PutUint32(p, l)
-	return p[4:]
-}
-
-/* decode 32 bits unsigned int (lsb) */
-func ikcp_decode32u(p []byte, l *uint32) []byte {
-	*l = binary.LittleEndian.Uint32(p)
-	return p[4:]
-}
-
-func _imin_(a, b uint32) uint32 {
-	if a <= b {
-		return a
-	}
-	return b
-}
-
-func _imax_(a, b uint32) uint32 {
-	if a >= b {
-		return a
-	}
-	return b
-}
-
-func _ibound_(lower, middle, upper uint32) uint32 {
-	return _imin_(_imax_(lower, middle), upper)
-}
+// logoutput_callback is a prototype which logging kcp trace output
+type logoutput_callback func(msg string, args ...any)
 
 func _itimediff(later, earlier uint32) int32 {
 	return (int32)(later - earlier)
@@ -138,18 +124,19 @@ type segment struct {
 	data     []byte
 }
 
-// encode a segment into buffer
+// encode a segment header into buffer
 func (seg *segment) encode(ptr []byte) []byte {
-	ptr = ikcp_encode32u(ptr, seg.conv)
-	ptr = ikcp_encode8u(ptr, seg.cmd)
-	ptr = ikcp_encode8u(ptr, seg.frg)
-	ptr = ikcp_encode16u(ptr, seg.wnd)
-	ptr = ikcp_encode32u(ptr, seg.ts)
-	ptr = ikcp_encode32u(ptr, seg.sn)
-	ptr = ikcp_encode32u(ptr, seg.una)
-	ptr = ikcp_encode32u(ptr, uint32(len(seg.data)))
+	_ = ptr[IKCP_OVERHEAD-1] // BCE hint
+	binary.LittleEndian.PutUint32(ptr, seg.conv)
+	ptr[4] = seg.cmd
+	ptr[5] = seg.frg
+	binary.LittleEndian.PutUint16(ptr[6:], seg.wnd)
+	binary.LittleEndian.PutUint32(ptr[8:], seg.ts)
+	binary.LittleEndian.PutUint32(ptr[12:], seg.sn)
+	binary.LittleEndian.PutUint32(ptr[16:], seg.una)
+	binary.LittleEndian.PutUint32(ptr[20:], uint32(len(seg.data)))
 	atomic.AddUint64(&DefaultSnmp.OutSegs, 1)
-	return ptr
+	return ptr[IKCP_OVERHEAD:]
 }
 
 // segmentHeap is a min-heap of segments, used for receiving segments in order
@@ -173,14 +160,15 @@ func (h *segmentHeap) Less(i, j int) bool {
 }
 
 func (h *segmentHeap) Swap(i, j int) { h.segments[i], h.segments[j] = h.segments[j], h.segments[i] }
-func (h *segmentHeap) Push(x interface{}) {
+func (h *segmentHeap) Push(x any) {
 	h.segments = append(h.segments, x.(segment))
 	h.marks[x.(segment).sn] = struct{}{}
 }
 
-func (h *segmentHeap) Pop() interface{} {
+func (h *segmentHeap) Pop() any {
 	n := len(h.segments)
 	x := h.segments[n-1]
+	h.segments[n-1] = segment{} // clear reference to avoid memory leak
 	h.segments = h.segments[0 : n-1]
 	delete(h.marks, x.sn)
 	return x
@@ -207,6 +195,8 @@ type KCP struct {
 	fastresend     int32
 	nocwnd, stream int32
 
+	logmask KCPLogType
+
 	snd_queue *RingBuffer[segment]
 	rcv_queue *RingBuffer[segment]
 	snd_buf   *RingBuffer[segment]
@@ -216,6 +206,8 @@ type KCP struct {
 
 	buffer []byte
 	output output_callback
+
+	log logoutput_callback
 }
 
 type ackItem struct {
@@ -236,7 +228,7 @@ func NewKCP(conv uint32, output output_callback) *KCP {
 	kcp.rmt_wnd = IKCP_WND_RCV
 	kcp.mtu = IKCP_MTU_DEF
 	kcp.mss = kcp.mtu - IKCP_OVERHEAD
-	kcp.buffer = make([]byte, kcp.mtu)
+	kcp.buffer = make([]byte, (kcp.mtu+IKCP_OVERHEAD)*3)
 	kcp.rx_rto = IKCP_RTO_DEF
 	kcp.rx_minrto = IKCP_RTO_MIN
 	kcp.interval = IKCP_INTERVAL
@@ -253,14 +245,14 @@ func NewKCP(conv uint32, output output_callback) *KCP {
 
 // newSegment creates a KCP segment
 func (kcp *KCP) newSegment(size int) (seg segment) {
-	seg.data = xmitBuf.Get().([]byte)[:size]
+	seg.data = defaultBufferPool.Get()[:size]
 	return
 }
 
 // recycleSegment recycles a KCP segment
 func (kcp *KCP) recycleSegment(seg *segment) {
 	if seg.data != nil {
-		xmitBuf.Put(seg.data)
+		defaultBufferPool.Put(seg.data)
 		seg.data = nil
 	}
 }
@@ -323,6 +315,7 @@ func (kcp *KCP) Recv(buffer []byte) (n int) {
 		n += len(seg.data)
 		kcp.recycleSegment(&seg)
 		if seg.frg == 0 {
+			kcp.debugLog(IKCP_LOG_RECV, "stream", kcp.stream, "conv", kcp.conv, "sn", seg.sn, "ts", seg.ts, "datalen", n)
 			break
 		}
 	}
@@ -356,16 +349,15 @@ func (kcp *KCP) Send(buffer []byte) int {
 		return -1
 	}
 
+	kcp.debugLog(IKCP_LOG_SEND, "stream", kcp.stream, "conv", kcp.conv, "datalen", len(buffer))
+
 	// append to previous segment in streaming mode (if possible)
 	if kcp.stream != 0 {
 		if n := kcp.snd_queue.Len(); n > 0 {
 			for seg := range kcp.snd_queue.ForEachReverse {
 				if len(seg.data) < int(kcp.mss) {
 					capacity := int(kcp.mss) - len(seg.data)
-					extend := capacity
-					if len(buffer) < capacity {
-						extend = len(buffer)
-					}
+					extend := min(len(buffer), capacity)
 
 					// grow slice, the underlying cap is guaranteed to
 					// be larger than kcp.mss
@@ -399,11 +391,7 @@ func (kcp *KCP) Send(buffer []byte) int {
 
 	for i := 0; i < count; i++ {
 		var size int
-		if len(buffer) > int(kcp.mss) {
-			size = int(kcp.mss)
-		} else {
-			size = len(buffer)
-		}
+		size = min(len(buffer), int(kcp.mss))
 		seg := kcp.newSegment(size)
 		copy(seg.data, buffer[:size])
 		if kcp.stream == 0 { // message mode
@@ -439,8 +427,8 @@ func (kcp *KCP) update_ack(rtt int32) {
 			kcp.rx_rttvar += (delta - kcp.rx_rttvar) >> 2
 		}
 	}
-	rto = uint32(kcp.rx_srtt) + _imax_(kcp.interval, uint32(kcp.rx_rttvar)<<2)
-	kcp.rx_rto = _ibound_(kcp.rx_minrto, rto, IKCP_RTO_MAX)
+	rto = uint32(kcp.rx_srtt) + max(kcp.interval, uint32(kcp.rx_rttvar)<<2)
+	kcp.rx_rto = min(max(kcp.rx_minrto, rto), IKCP_RTO_MAX)
 }
 
 func (kcp *KCP) shrink_buf() {
@@ -472,18 +460,26 @@ func (kcp *KCP) parse_ack(sn uint32) {
 	}
 }
 
-func (kcp *KCP) parse_fastack(sn, ts uint32) {
+func (kcp *KCP) parse_fastack(sn, ts uint32) int {
+	shouldFastAck := 0
 	if _itimediff(sn, kcp.snd_una) < 0 || _itimediff(sn, kcp.snd_nxt) >= 0 {
-		return
+		return 0
 	}
 
 	for seg := range kcp.snd_buf.ForEach {
 		if _itimediff(sn, seg.sn) < 0 {
 			break
 		} else if sn != seg.sn && _itimediff(seg.ts, ts) <= 0 {
-			seg.fastack++
+			if seg.fastack != 0xFFFFFFFF {
+				seg.fastack++
+				if seg.fastack >= uint32(kcp.fastresend) {
+					shouldFastAck = 1
+				}
+			}
 		}
 	}
+
+	return shouldFastAck
 }
 
 func (kcp *KCP) parse_una(una uint32) int {
@@ -516,12 +512,14 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 	repeat := false
 	if !kcp.rcv_buf.Has(sn) {
 		// replicate the content if it's new
-		dataCopy := xmitBuf.Get().([]byte)[:len(newseg.data)]
+		dataCopy := defaultBufferPool.Get()[:len(newseg.data)]
 		copy(dataCopy, newseg.data)
 		newseg.data = dataCopy
 
 		// insert the new segment into rcv_buf
 		heap.Push(kcp.rcv_buf, newseg)
+	} else {
+		repeat = true
 	}
 
 	// move available data from rcv_buf -> rcv_queue
@@ -546,38 +544,39 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 // codecs.
 //
 // 'ackNoDelay' will trigger immediate ACK, but surely it will not be efficient in bandwidth
-func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
+func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 	snd_una := kcp.snd_una
 	if len(data) < IKCP_OVERHEAD {
 		return -1
 	}
 
 	var latest uint32 // the latest ack packet
-	var flag int
+	var updateRTT int
 	var inSegs uint64
-	var windowSlides bool
+	var flushSegments int // signal to flush segments
 
 	for {
-		var ts, sn, length, una, conv uint32
-		var wnd uint16
-		var cmd, frg uint8
-
 		if len(data) < int(IKCP_OVERHEAD) {
 			break
 		}
 
-		data = ikcp_decode32u(data, &conv)
+		_ = data[IKCP_OVERHEAD-1] // BCE hint
+		conv := binary.LittleEndian.Uint32(data)
+		cmd := data[4]
+		frg := data[5]
+		wnd := binary.LittleEndian.Uint16(data[6:])
+		ts := binary.LittleEndian.Uint32(data[8:])
+		sn := binary.LittleEndian.Uint32(data[12:])
+		una := binary.LittleEndian.Uint32(data[16:])
+		length := binary.LittleEndian.Uint32(data[20:])
+		data = data[IKCP_OVERHEAD:]
+
 		if conv != kcp.conv {
 			return -1
 		}
 
-		data = ikcp_decode8u(data, &cmd)
-		data = ikcp_decode8u(data, &frg)
-		data = ikcp_decode16u(data, &wnd)
-		data = ikcp_decode32u(data, &ts)
-		data = ikcp_decode32u(data, &sn)
-		data = ikcp_decode32u(data, &una)
-		data = ikcp_decode32u(data, &length)
+		kcp.debugLog(IKCP_LOG_INPUT, "conv", conv, "cmd", cmd, "frg", frg, "wnd", wnd, "ts", ts, "sn", sn, "una", una, "len", length, "datalen", len(data))
+
 		if len(data) < int(length) {
 			return -2
 		}
@@ -588,46 +587,45 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 		}
 
 		// only trust window updates from regular packets. i.e: latest update
-		if regular {
+		if pktType == IKCP_PACKET_REGULAR {
 			kcp.rmt_wnd = uint32(wnd)
 		}
 		if kcp.parse_una(una) > 0 {
-			windowSlides = true
+			flushSegments |= 1
 		}
 		kcp.shrink_buf()
 
-		if cmd == IKCP_CMD_ACK {
+		switch cmd {
+		case IKCP_CMD_ACK:
+			kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
 			kcp.parse_ack(sn)
-			kcp.parse_fastack(sn, ts)
-			flag |= 1
+			flushSegments |= kcp.parse_fastack(sn, ts)
+			updateRTT |= 1
 			latest = ts
-		} else if cmd == IKCP_CMD_PUSH {
+		case IKCP_CMD_PUSH:
 			repeat := true
 			if _itimediff(sn, kcp.rcv_nxt+kcp.rcv_wnd) < 0 {
 				kcp.ack_push(sn, ts)
 				if _itimediff(sn, kcp.rcv_nxt) >= 0 {
-					var seg segment
-					seg.conv = conv
-					seg.cmd = cmd
-					seg.frg = frg
-					seg.wnd = wnd
-					seg.ts = ts
-					seg.sn = sn
-					seg.una = una
-					seg.data = data[:length] // delayed data copying
-					repeat = kcp.parse_data(seg)
+					repeat = kcp.parse_data(segment{
+						conv: conv, cmd: cmd, frg: frg, wnd: wnd,
+						ts: ts, sn: sn, una: una,
+						data: data[:length], // delayed data copying
+					})
 				}
 			}
-			if regular && repeat {
+			if pktType == IKCP_PACKET_REGULAR && repeat {
 				atomic.AddUint64(&DefaultSnmp.RepeatSegs, 1)
 			}
-		} else if cmd == IKCP_CMD_WASK {
+			kcp.debugLog(IKCP_LOG_IN_PUSH, "conv", conv, "sn", sn, "una", una, "ts", ts, "packettype", pktType, "repeat", repeat)
+		case IKCP_CMD_WASK:
 			// ready to send back IKCP_CMD_WINS in Ikcp_flush
 			// tell remote my window size
 			kcp.probe |= IKCP_ASK_TELL
-		} else if cmd == IKCP_CMD_WINS {
-			// do nothing
-		} else {
+			kcp.debugLog(IKCP_LOG_IN_WASK, "conv", conv, "wnd", wnd, "ts", ts)
+		case IKCP_CMD_WINS:
+			kcp.debugLog(IKCP_LOG_IN_WINS, "conv", conv, "wnd", wnd, "ts", ts)
+		default:
 			return -3
 		}
 
@@ -638,7 +636,7 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 
 	// update rtt with the latest ts
 	// ignore the FEC packet
-	if flag != 0 && regular {
+	if updateRTT != 0 && pktType == IKCP_PACKET_REGULAR {
 		current := currentMs()
 		if _itimediff(current, latest) >= 0 {
 			kcp.update_ack(_itimediff(current, latest))
@@ -674,10 +672,21 @@ func (kcp *KCP) Input(data []byte, regular, ackNoDelay bool) int {
 		}
 	}
 
-	if windowSlides { // if window has slided, flush
-		kcp.flush(false)
-	} else if ackNoDelay && len(kcp.acklist) > 0 { // ack immediately
-		kcp.flush(true)
+	// Determine if we need to flush data segments or acks
+	if flushSegments != 0 {
+		// If window has slided or, a fastack should be triggered,
+		// Flush immediately. In previous implementations, we only
+		// send out fastacks when interval timeouts, so the resending packets
+		// have to wait until then. Now, we try to flush as soon as we can.
+		kcp.flush(IKCP_FLUSH_FULL)
+	} else if len(kcp.acklist) >= int(kcp.mtu/IKCP_OVERHEAD) { // clocking
+		// This serves as the clock for low-latency network.(i.e. the latency is less than the interval.)
+		// If the other end is waiting for confirmations, it has to want until the interval timeouts then
+		// the flush() is triggered to send out the una & acks. In low-latency network, the interval time is too long to wait,
+		// so acks have to be sent out immediately when there are too many.
+		kcp.flush(IKCP_FLUSH_ACKONLY)
+	} else if ackNoDelay && len(kcp.acklist) > 0 { // testing(xtaci): ack immediately if acNoDelay is set
+		kcp.flush(IKCP_FLUSH_ACKONLY)
 	}
 	return 0
 }
@@ -690,13 +699,7 @@ func (kcp *KCP) wnd_unused() uint16 {
 }
 
 // flush pending data
-func (kcp *KCP) flush(ackOnly bool) uint32 {
-	defer func() {
-		atomic.StoreUint64(&DefaultSnmp.RingBufferSndQueue, uint64(kcp.snd_queue.MaxLen()))
-		atomic.StoreUint64(&DefaultSnmp.RingBufferRcvQueue, uint64(kcp.rcv_queue.MaxLen()))
-		atomic.StoreUint64(&DefaultSnmp.RingBufferSndBuffer, uint64(kcp.snd_buf.MaxLen()))
-	}()
-
+func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	var seg segment
 	seg.conv = kcp.conv
 	seg.cmd = IKCP_CMD_ACK
@@ -723,20 +726,27 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 		}
 	}
 
-	// flush acknowledges
-	for i, ack := range kcp.acklist {
-		makeSpace(IKCP_OVERHEAD)
-		// filter jitters caused by bufferbloat
-		if _itimediff(ack.sn, kcp.rcv_nxt) >= 0 || len(kcp.acklist)-1 == i {
-			seg.sn, seg.ts = ack.sn, ack.ts
-			ptr = seg.encode(ptr)
-		}
-	}
-	kcp.acklist = kcp.acklist[0:0]
-
-	if ackOnly { // flash remain ack segments
+	defer func() {
 		flushBuffer()
-		return kcp.interval
+		atomic.StoreUint64(&DefaultSnmp.RingBufferSndQueue, uint64(kcp.snd_queue.Len()))
+		atomic.StoreUint64(&DefaultSnmp.RingBufferRcvQueue, uint64(kcp.rcv_queue.Len()))
+		atomic.StoreUint64(&DefaultSnmp.RingBufferSndBuffer, uint64(kcp.snd_buf.Len()))
+	}()
+
+	/*
+	 * flush acknowledges
+	 */
+	if flushType == IKCP_FLUSH_ACKONLY || flushType == IKCP_FLUSH_FULL {
+		for i, ack := range kcp.acklist {
+			makeSpace(IKCP_OVERHEAD)
+			// filter jitters caused by bufferbloat
+			if _itimediff(ack.sn, kcp.rcv_nxt) >= 0 || len(kcp.acklist)-1 == i {
+				seg.sn, seg.ts = ack.sn, ack.ts
+				ptr = seg.encode(ptr)
+				kcp.debugLog(IKCP_LOG_OUT_ACK, "conv", seg.conv, "sn", seg.sn, "una", seg.una, "ts", seg.ts)
+			}
+		}
+		kcp.acklist = kcp.acklist[0:0]
 	}
 
 	// probe window size (if remote window size equals zero)
@@ -763,11 +773,14 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 		kcp.probe_wait = 0
 	}
 
-	// flush window probing commands
+	/*
+	 * flush window probing commands
+	 */
 	if (kcp.probe & IKCP_ASK_SEND) != 0 {
 		seg.cmd = IKCP_CMD_WASK
 		makeSpace(IKCP_OVERHEAD)
 		ptr = seg.encode(ptr)
+		kcp.debugLog(IKCP_LOG_OUT_WASK, "conv", seg.conv, "wnd", seg.wnd, "ts", seg.ts)
 	}
 
 	// flush window probing commands
@@ -775,14 +788,15 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 		seg.cmd = IKCP_CMD_WINS
 		makeSpace(IKCP_OVERHEAD)
 		ptr = seg.encode(ptr)
+		kcp.debugLog(IKCP_LOG_OUT_WINS, "conv", seg.conv, "wnd", seg.wnd, "ts", seg.ts)
 	}
 
 	kcp.probe = 0
 
 	// calculate window size
-	cwnd := _imin_(kcp.snd_wnd, kcp.rmt_wnd)
+	cwnd := min(kcp.snd_wnd, kcp.rmt_wnd)
 	if kcp.nocwnd == 0 {
-		cwnd = _imin_(kcp.cwnd, cwnd)
+		cwnd = min(kcp.cwnd, cwnd)
 	}
 
 	// sliding window, controlled by snd_nxt && sna_una+cwnd
@@ -792,12 +806,11 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 			break
 		}
 
-		seg, ok := kcp.snd_queue.Pop()
+		newseg, ok := kcp.snd_queue.Pop()
 		if !ok {
 			break
 		}
 
-		newseg := seg
 		newseg.conv = kcp.conv
 		newseg.cmd = IKCP_CMD_PUSH
 		newseg.sn = kcp.snd_nxt
@@ -812,72 +825,75 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 		resent = 0xffffffff
 	}
 
-	// check for retransmissions
+	/*
+	 * flush segments
+	 */
 	current := currentMs()
 	var change, lostSegs, fastRetransSegs, earlyRetransSegs uint64
-	minrto := int32(kcp.interval)
+	nextUpdate = kcp.interval
 
-	for segment := range kcp.snd_buf.ForEach {
-		needsend := false
-		if segment.acked == 1 {
-			continue
-		}
-		if segment.xmit == 0 { // initial transmit
-			needsend = true
-			segment.rto = kcp.rx_rto
-			segment.resendts = current + segment.rto
-		} else if segment.fastack >= resent { // fast retransmit
-			needsend = true
-			segment.fastack = 0
-			segment.rto = kcp.rx_rto
-			segment.resendts = current + segment.rto
-			change++
-			fastRetransSegs++
-		} else if segment.fastack > 0 && newSegsCount == 0 { // early retransmit
-			needsend = true
-			segment.fastack = 0
-			segment.rto = kcp.rx_rto
-			segment.resendts = current + segment.rto
-			change++
-			earlyRetransSegs++
-		} else if _itimediff(current, segment.resendts) >= 0 { // RTO
-			needsend = true
-			if kcp.nodelay == 0 {
-				segment.rto += kcp.rx_rto
-			} else {
-				segment.rto += kcp.rx_rto / 2
+	if flushType == IKCP_FLUSH_FULL {
+		for segment := range kcp.snd_buf.ForEach {
+			needsend := false
+			if segment.acked == 1 {
+				continue
 			}
-			segment.fastack = 0
-			segment.resendts = current + segment.rto
-			lostSegs++
-		}
-
-		if needsend {
-			current = currentMs()
-			segment.xmit++
-			segment.ts = current
-			segment.wnd = seg.wnd
-			segment.una = seg.una
-
-			need := IKCP_OVERHEAD + len(segment.data)
-			makeSpace(need)
-			ptr = segment.encode(ptr)
-			copy(ptr, segment.data)
-			ptr = ptr[len(segment.data):]
-
-			if segment.xmit >= kcp.dead_link {
-				kcp.state = 0xFFFFFFFF
+			if segment.xmit == 0 { // initial transmit
+				needsend = true
+				segment.rto = kcp.rx_rto
+				segment.resendts = current + segment.rto
+			} else if segment.fastack >= resent && segment.fastack != 0xFFFFFFFF { // fast retransmit
+				needsend = true
+				segment.fastack = 0xFFFFFFFF // must wait until RTO to reset
+				segment.rto = kcp.rx_rto
+				segment.resendts = current + segment.rto
+				change++
+				fastRetransSegs++
+			} else if segment.fastack > 0 && segment.fastack != 0xFFFFFFFF && newSegsCount == 0 { // early retransmit
+				needsend = true
+				segment.fastack = 0xFFFFFFFF
+				segment.rto = kcp.rx_rto
+				segment.resendts = current + segment.rto
+				change++
+				earlyRetransSegs++
+			} else if _itimediff(current, segment.resendts) >= 0 { // RTO
+				needsend = true
+				if kcp.nodelay == 0 {
+					segment.rto += kcp.rx_rto
+				} else {
+					segment.rto += kcp.rx_rto / 2
+				}
+				segment.fastack = 0
+				segment.resendts = current + segment.rto
+				lostSegs++
 			}
-		}
 
-		// get the nearest rto
-		if rto := _itimediff(segment.resendts, current); rto > 0 && rto < minrto {
-			minrto = rto
+			if needsend {
+				current = currentMs()
+				segment.xmit++
+				segment.ts = current
+				segment.wnd = seg.wnd
+				segment.una = seg.una
+
+				need := IKCP_OVERHEAD + len(segment.data)
+				makeSpace(need)
+				ptr = segment.encode(ptr)
+				copy(ptr, segment.data)
+				ptr = ptr[len(segment.data):]
+
+				kcp.debugLog(IKCP_LOG_OUT_PUSH, "conv", segment.conv, "sn", segment.sn, "frg", segment.frg, "una", segment.una, "ts", segment.ts, "xmit", segment.xmit, "datalen", len(segment.data))
+
+				if segment.xmit >= kcp.dead_link {
+					kcp.state = 0xFFFFFFFF
+				}
+			}
+
+			// get the nearest rto
+			if rto := _itimediff(segment.resendts, current); rto > 0 && uint32(rto) < nextUpdate {
+				nextUpdate = uint32(rto)
+			}
 		}
 	}
-
-	// flash remain segments
-	flushBuffer()
 
 	// counter updates
 	sum := lostSegs
@@ -902,20 +918,14 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 		// rate halving, https://tools.ietf.org/html/rfc6937
 		if change > 0 {
 			inflight := kcp.snd_nxt - kcp.snd_una
-			kcp.ssthresh = inflight / 2
-			if kcp.ssthresh < IKCP_THRESH_MIN {
-				kcp.ssthresh = IKCP_THRESH_MIN
-			}
+			kcp.ssthresh = max(inflight/2, IKCP_THRESH_MIN)
 			kcp.cwnd = kcp.ssthresh + resent
 			kcp.incr = kcp.cwnd * kcp.mss
 		}
 
 		// congestion control, https://tools.ietf.org/html/rfc5681
 		if lostSegs > 0 {
-			kcp.ssthresh = cwnd / 2
-			if kcp.ssthresh < IKCP_THRESH_MIN {
-				kcp.ssthresh = IKCP_THRESH_MIN
-			}
+			kcp.ssthresh = max(cwnd/2, IKCP_THRESH_MIN)
 			kcp.cwnd = 1
 			kcp.incr = kcp.mss
 		}
@@ -926,7 +936,7 @@ func (kcp *KCP) flush(ackOnly bool) uint32 {
 		}
 	}
 
-	return uint32(minrto)
+	return nextUpdate
 }
 
 // (deprecated)
@@ -955,7 +965,7 @@ func (kcp *KCP) Update() {
 		if _itimediff(current, kcp.ts_flush) >= 0 {
 			kcp.ts_flush = current + kcp.interval
 		}
-		kcp.flush(false)
+		kcp.flush(IKCP_FLUSH_FULL)
 	}
 }
 
@@ -1016,14 +1026,9 @@ func (kcp *KCP) SetMtu(mtu int) int {
 		return -1
 	}
 
-	buffer := make([]byte, mtu)
-	if buffer == nil {
-		return -2
-	}
-
 	kcp.mtu = uint32(mtu)
 	kcp.mss = kcp.mtu - IKCP_OVERHEAD
-	kcp.buffer = buffer
+	kcp.buffer = make([]byte, (mtu+IKCP_OVERHEAD)*3)
 	return 0
 }
 
@@ -1073,4 +1078,14 @@ func (kcp *KCP) WndSize(sndwnd, rcvwnd int) int {
 // WaitSnd gets how many packet is waiting to be sent
 func (kcp *KCP) WaitSnd() int {
 	return kcp.snd_buf.Len() + kcp.snd_queue.Len()
+}
+
+// SetLogger configures the trace logger
+func (kcp *KCP) SetLogger(mask KCPLogType, logger logoutput_callback) {
+	if logger == nil {
+		kcp.logmask = 0
+		return
+	}
+	kcp.logmask = mask
+	kcp.log = logger
 }
