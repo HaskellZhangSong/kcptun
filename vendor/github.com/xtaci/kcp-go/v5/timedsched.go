@@ -40,16 +40,16 @@ type timedFunc struct {
 // a heap for sorted timed function
 type timedFuncHeap []timedFunc
 
-func (h timedFuncHeap) Len() int            { return len(h) }
-func (h timedFuncHeap) Less(i, j int) bool  { return h[i].ts.Before(h[j].ts) }
-func (h timedFuncHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
-func (h *timedFuncHeap) Push(x interface{}) { *h = append(*h, x.(timedFunc)) }
-func (h *timedFuncHeap) Pop() interface{} {
+func (h timedFuncHeap) Len() int           { return len(h) }
+func (h timedFuncHeap) Less(i, j int) bool { return h[i].ts.Before(h[j].ts) }
+func (h timedFuncHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *timedFuncHeap) Push(x any)        { *h = append(*h, x.(timedFunc)) }
+func (h *timedFuncHeap) Pop() any {
 	old := *h
 	n := len(old)
 	x := old[n-1]
-	old[n-1].execute = nil // avoid memory leak
-	*h = old[0 : n-1]
+	old[n-1] = timedFunc{} // clear to avoid memory leak (both execute and ts)
+	*h = old[:n-1]
 	return x
 }
 
@@ -74,7 +74,7 @@ func NewTimedSched(parallel int) *TimedSched {
 	ts.die = make(chan struct{})
 	ts.chPrependNotify = make(chan struct{}, 1)
 
-	for i := 0; i < parallel; i++ {
+	for range parallel {
 		go ts.sched()
 	}
 	go ts.prepend()
@@ -129,22 +129,14 @@ func (ts *TimedSched) prepend() {
 		select {
 		case <-ts.chPrependNotify:
 			ts.prependLock.Lock()
-			// keep cap to reuse slice
-			if cap(tasks) < cap(ts.prependTasks) {
-				tasks = make([]timedFunc, 0, cap(ts.prependTasks))
-			}
-			tasks = tasks[:len(ts.prependTasks)]
-			copy(tasks, ts.prependTasks)
-			for k := range ts.prependTasks {
-				ts.prependTasks[k].execute = nil // avoid memory leak
-			}
-			ts.prependTasks = ts.prependTasks[:0]
+			// swap slices to minimize time under lock
+			tasks, ts.prependTasks = ts.prependTasks, tasks[:0]
 			ts.prependLock.Unlock()
 
 			for k := range tasks {
 				select {
 				case ts.chTask <- tasks[k]:
-					tasks[k].execute = nil // avoid memory leak
+					tasks[k] = timedFunc{} // clear to avoid memory leak
 				case <-ts.die:
 					return
 				}
